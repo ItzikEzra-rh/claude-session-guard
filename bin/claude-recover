@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""
+claude-recover — Find and resume crashed Claude Code sessions.
+
+Scans ~/.claude/active-sessions/ for tracking files left behind by sessions
+that crashed (PID is dead). Optionally resumes them in tmux.
+
+Usage:
+  claude-recover              Show crashed sessions
+  claude-recover --tmux       Resume all crashed sessions in tmux windows
+  claude-recover --clean      Remove stale tracking files without resuming
+  claude-recover --list       Show all tracked sessions (alive + crashed)
+"""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import ast
+import re
+from pathlib import Path
+
+ACTIVE_DIR = Path.home() / ".claude" / "active-sessions"
+PROJECTS_DIR = Path.home() / ".claude" / "projects"
+
+
+def is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # process exists but we can't signal it
+    except (ValueError, OSError):
+        return False
+
+
+def load_sessions():
+    if not ACTIVE_DIR.exists():
+        return []
+    sessions = []
+    for f in ACTIVE_DIR.glob("*.json"):
+        try:
+            with open(f) as fh:
+                data = json.load(fh)
+            data["_file"] = str(f)
+            data["_alive"] = is_pid_alive(data.get("pid", 0))
+            sessions.append(data)
+        except (json.JSONDecodeError, KeyError):
+            pass
+    sessions.sort(key=lambda s: s.get("started_at", ""), reverse=True)
+    return sessions
+
+
+def get_first_user_message(session_id: str, cwd: str) -> str:
+    """Extract first user message from the JSONL conversation file."""
+    # Convert cwd to project dir name
+    project_dir_name = cwd.replace("/", "-")
+    if project_dir_name.startswith("-"):
+        project_dir_name = project_dir_name  # keep leading dash
+    else:
+        project_dir_name = "-" + project_dir_name
+
+    jsonl_path = PROJECTS_DIR / project_dir_name / f"{session_id}.jsonl"
+    if not jsonl_path.exists():
+        return ""
+
+    try:
+        with open(jsonl_path) as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                    if entry.get("type") != "user":
+                        continue
+                    msg_raw = entry.get("message", "")
+                    if isinstance(msg_raw, str):
+                        msg = ast.literal_eval(msg_raw)
+                    else:
+                        msg = msg_raw
+                    content = msg.get("content", "")
+                    if isinstance(content, list):
+                        continue
+                    if not isinstance(content, str) or len(content) < 10:
+                        continue
+                    if content.startswith("<local-command") or content.startswith("<command-"):
+                        continue
+                    # Strip XML tags for display
+                    content = re.sub(r"<[^>]+>", " ", content)
+                    content = re.sub(r"\s+", " ", content).strip()
+                    if len(content) > 10:
+                        return content[:120]
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return ""
+
+
+def generate_session_name(session_id: str, cwd: str, first_msg: str) -> str:
+    """Generate a short descriptive name for the session."""
+    project = os.path.basename(cwd) if cwd else "unknown"
+    if first_msg:
+        # Take first few meaningful words
+        words = first_msg.split()[:5]
+        slug = "-".join(w.lower() for w in words if w.isalnum() or w.replace("-", "").isalnum())
+        slug = slug[:30]
+        if slug:
+            return slug
+    return project
+
+
+def show_sessions(sessions, show_alive=False):
+    crashed = [s for s in sessions if not s["_alive"]]
+    alive = [s for s in sessions if s["_alive"]]
+
+    if show_alive and alive:
+        print(f"\033[32m● {len(alive)} active session(s):\033[0m")
+        for s in alive:
+            project = os.path.basename(s.get("cwd", ""))
+            name = s.get("name", "") or project
+            tmux = ""
+            if s.get("tmux_session"):
+                tmux = f" [tmux:{s['tmux_session']}:{s.get('tmux_window', '')}]"
+            print(f"  PID {s['pid']} | {s.get('started_at', '')[:19]} | {name}{tmux}")
+        print()
+
+    if not crashed:
+        print("\033[32m✓ No crashed sessions found.\033[0m")
+        return
+
+    print(f"\033[31m✗ {len(crashed)} crashed session(s):\033[0m\n")
+    for i, s in enumerate(crashed):
+        sid = s.get("session_id", "unknown")
+        project = os.path.basename(s.get("cwd", ""))
+        name = s.get("name", "") or project
+        first_msg = get_first_user_message(sid, s.get("cwd", ""))
+        branch = s.get("git_branch", "")
+        tmux_info = ""
+        if s.get("tmux_session"):
+            tmux_info = f"  was in tmux: {s['tmux_session']}:{s.get('tmux_window', '')}"
+
+        print(f"  {i+1}. \033[1m{name}\033[0m")
+        print(f"     ID:      {sid[:12]}...")
+        print(f"     Started: {s.get('started_at', '')[:19]}")
+        print(f"     Dir:     {s.get('cwd', '')}")
+        if branch:
+            print(f"     Branch:  {branch}")
+        if tmux_info:
+            print(f"    {tmux_info}")
+        if first_msg:
+            print(f"     Context: {first_msg}")
+        print()
+
+    print("Resume commands:")
+    print(f"  claude-recover --tmux     # Open all in tmux")
+    for s in crashed:
+        sid = s.get("session_id", "unknown")
+        print(f"  claude --resume {sid}")
+
+
+def resume_in_tmux(sessions):
+    crashed = [s for s in sessions if not s["_alive"]]
+    if not crashed:
+        print("No crashed sessions to resume.")
+        return
+
+    tmux_session = "claude-recover"
+    # Kill existing recovery session if any
+    subprocess.run(["tmux", "kill-session", "-t", tmux_session], capture_output=True)
+
+    first = True
+    for s in crashed:
+        sid = s.get("session_id", "unknown")
+        cwd = s.get("cwd", os.path.expanduser("~"))
+        first_msg = get_first_user_message(sid, cwd)
+        name = generate_session_name(sid, cwd, first_msg)
+        dt = s.get("started_at", "")[:5+5]  # MM-DD
+        if len(dt) >= 10:
+            dt = dt[5:]  # just MM-DD
+        label = f"{dt}:{name}"[:40]
+
+        cmd = f"cd {cwd} && claude --resume {sid}"
+
+        if first:
+            subprocess.run(["tmux", "new-session", "-d", "-s", tmux_session, "-n", label, cmd])
+            first = False
+        else:
+            subprocess.run(["tmux", "new-window", "-t", tmux_session, "-n", label, cmd])
+
+    # Remove tracking files for crashed sessions (they'll re-register on resume)
+    for s in crashed:
+        f = s.get("_file")
+        if f and os.path.exists(f):
+            os.remove(f)
+
+    print(f"\033[32m✓ Opened {len(crashed)} session(s) in tmux session '{tmux_session}'.\033[0m")
+    print(f"  tmux attach -t {tmux_session}")
+
+
+def clean_stale(sessions):
+    crashed = [s for s in sessions if not s["_alive"]]
+    if not crashed:
+        print("Nothing to clean.")
+        return
+    for s in crashed:
+        f = s.get("_file")
+        if f and os.path.exists(f):
+            os.remove(f)
+            print(f"  Removed: {os.path.basename(f)} ({s.get('session_id', '')[:12]})")
+    print(f"\033[32m✓ Cleaned {len(crashed)} stale tracking file(s).\033[0m")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Find and resume crashed Claude Code sessions.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  claude-recover              Show crashed sessions
+  claude-recover --tmux       Resume all in tmux windows
+  claude-recover --clean      Remove stale entries
+  claude-recover --list       Show all tracked sessions
+        """,
+    )
+    parser.add_argument("--tmux", action="store_true", help="Resume crashed sessions in tmux")
+    parser.add_argument("--clean", action="store_true", help="Remove stale tracking files")
+    parser.add_argument("--list", action="store_true", help="Show all sessions (alive + crashed)")
+    args = parser.parse_args()
+
+    sessions = load_sessions()
+
+    if not sessions:
+        print("No tracked sessions found.")
+        print(f"(Tracking dir: {ACTIVE_DIR})")
+        if not ACTIVE_DIR.exists():
+            print("\nHave you installed the hooks? Run: claude-session-guard install")
+        return
+
+    if args.tmux:
+        resume_in_tmux(sessions)
+    elif args.clean:
+        clean_stale(sessions)
+    else:
+        show_sessions(sessions, show_alive=args.list)
+
+
+if __name__ == "__main__":
+    main()
