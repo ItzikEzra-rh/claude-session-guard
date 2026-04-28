@@ -5,7 +5,25 @@ ACTIVE_DIR="${HOME}/.claude/active-sessions"
 SESSIONS_DIR="${HOME}/.claude/sessions"
 mkdir -p "$ACTIVE_DIR"
 
-CLAUDE_PID="$PPID"
+# --- Find Claude's PID ---
+# Hook runs as: Claude → bash → this script
+# Walk up the process tree to find the PID that has a session file
+CLAUDE_PID=""
+CHECK_PID="$$"
+for _ in 1 2 3 4 5; do
+  PARENT=$(ps -o ppid= -p "$CHECK_PID" 2>/dev/null | tr -d ' ')
+  [ -z "$PARENT" ] && break
+  if [ -f "${SESSIONS_DIR}/${PARENT}.json" ]; then
+    CLAUDE_PID="$PARENT"
+    break
+  fi
+  CHECK_PID="$PARENT"
+done
+
+# Fallback: if no session file found, use PPID and hope for the best
+if [ -z "$CLAUDE_PID" ]; then
+  CLAUDE_PID="$PPID"
+fi
 
 # --- Read session file (with retry — may not be written yet) ---
 SESSION_FILE="${SESSIONS_DIR}/${CLAUDE_PID}.json"
@@ -16,16 +34,22 @@ SESSION_NAME=""
 
 for _ in 1 2 3 4 5; do
   if [ -f "$SESSION_FILE" ]; then
-    SESSION_ID=$(python3 -c "import json; d=json.load(open('${SESSION_FILE}')); print(d.get('sessionId',''))" 2>/dev/null || true)
-    CWD=$(python3 -c "import json; d=json.load(open('${SESSION_FILE}')); print(d.get('cwd',''))" 2>/dev/null || true)
-    KIND=$(python3 -c "import json; d=json.load(open('${SESSION_FILE}')); print(d.get('kind',''))" 2>/dev/null || true)
-    SESSION_NAME=$(python3 -c "import json; d=json.load(open('${SESSION_FILE}')); print(d.get('name',''))" 2>/dev/null || true)
+    eval "$(python3 -c "
+import json, sys
+try:
+    d = json.load(open('${SESSION_FILE}'))
+    print(f'SESSION_ID={d.get(\"sessionId\", \"\")}')
+    print(f'CWD={d.get(\"cwd\", \"\")}')
+    print(f'KIND={d.get(\"kind\", \"\")}')
+    print(f'SESSION_NAME={d.get(\"name\", \"\")}')
+except: pass
+" 2>/dev/null)" || true
     break
   fi
   sleep 0.1
 done
 
-# Fallback: use environment if session file wasn't found
+# Fallback
 CWD="${CWD:-$(pwd)}"
 KIND="${KIND:-unknown}"
 
@@ -45,7 +69,7 @@ if [ -n "${TMUX:-}" ]; then
   TMUX_WINDOW=$(tmux display-message -p '#I:#W' 2>/dev/null || echo "")
 fi
 
-# --- Write tracking file ---
+# --- Write tracking file (keyed by Claude's PID) ---
 python3 -c "
 import json
 entry = {
